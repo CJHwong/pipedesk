@@ -90,6 +90,22 @@ for badLink in [#"{"label":"Web","url":"http://localhost:80","remotePort":0}"#,
     } catch { precondition(error is PipeError) }
 }
 
+// A misspelled key is not a missing key. "remote_port" left the forward on the
+// local port's number, and the link only ever showed as not answering.
+for (misspelled, key) in [(#"{"label":"Model","url":"http://localhost:14435","remote_port":11434}"#, "remote_port"),
+                          (#"{"label":"Model","url":"http://localhost:14435","remoteport":11434}"#, "remoteport")] {
+    do {
+        _ = try Config.decode(Data("""
+        {"tunnels":[{"name":"Example","tunnelAlias":"example","probePort":80,"links":[\(misspelled)]}]}
+        """.utf8))
+        fatalError("A link with an unknown key was accepted: \(misspelled)")
+    } catch let error as PipeError {
+        let message = error.localizedDescription
+        precondition(message.contains("\"\(key)\"") && message.contains("Model") && message.contains("remotePort"),
+                     "The error does not name the key, the link and the known keys: \(message)")
+    }
+}
+
 // A SOCKS tunnel reaches web links on other hosts through the bastion, which
 // only allows the destinations in its permitopen list.
 let socksTunnel = try Config.decode(Data("""

@@ -55,6 +55,10 @@ struct Link: Codable, Equatable {
     // another local port for it.
     var remotePort: UInt16?
 
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case label, url, remotePort
+    }
+
     // The local port a link reaches its service through. A link to another
     // host does not go through the tunnel, so it has nothing to check here.
     var localPort: UInt16? {
@@ -90,6 +94,32 @@ struct Link: Codable, Equatable {
         case "http", "https": return "safari"
         default: return "arrow.up.right.square"
         }
+    }
+}
+
+// A decoder skips keys it does not know. A misspelled "remotePort" then sends
+// the forward to the local port's number on the remote, where nothing listens,
+// and the link only shows as not answering. Refuse the key and name it instead.
+// The initializer lives in an extension so Link keeps its memberwise one.
+extension Link {
+    private struct AnyKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        label = try values.decode(String.self, forKey: .label)
+        url = try values.decode(String.self, forKey: .url)
+        remotePort = try values.decodeIfPresent(UInt16.self, forKey: .remotePort)
+        let known = Set(CodingKeys.allCases.map(\.stringValue))
+        let unknown = try decoder.container(keyedBy: AnyKey.self).allKeys.map(\.stringValue)
+            .filter { !known.contains($0) }.sorted()
+        guard let first = unknown.first else { return }
+        throw PipeError.invalid("\(label): unknown key \"\(first)\". A link takes only "
+            + CodingKeys.allCases.map(\.stringValue).joined(separator: ", ") + ".")
     }
 }
 

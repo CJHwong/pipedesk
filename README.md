@@ -195,6 +195,7 @@ The SSH configuration format is:
 Define these aliases in `~/.ssh/config`. PipeDesk runs the forward alias with `ssh -N`.
 The alias needs only the host details. PipeDesk adds one `-L` forward for each link to `localhost`, `127.0.0.1` or `::1`.
 The forward goes to the same port on the remote's `127.0.0.1`. Set `remotePort` when the remote port differs.
+A link takes only `label`, `url` and `remotePort`. PipeDesk refuses any other key, so a misspelled `remotePort` shows as a configuration error, not as a link that never answers.
 A `LocalForward` that repeats one of these is harmless, because ssh skips the duplicate.
 New installations have no personal aliases, ports, or service links.
 Invalid configuration does not start example connections.
@@ -202,6 +203,8 @@ Invalid configuration does not start example connections.
 ### One connection to a jump host
 
 Several ssh sessions to one host can share a single connection. In `~/.ssh/config`, give the forward alias `ControlMaster yes` and a `ControlPath`, and set `controlPath` on its tunnel to the same path. Give the other aliases for that host `ControlMaster no` and the same `ControlPath`. They ride on the tunnel's connection while it is up, and connect on their own while it is down.
+
+The tunnel's connection keeps every forward a rider asks for, after the rider exits. So an `ssh -N -L 8080:localhost:80 <alias>` that rides on it holds port 8080 until the tunnel restarts, even after you stop it. Add the port as a link instead, and PipeDesk opens and closes it with the tunnel. For a one-off forward, run `ssh -S none -L ...` so it has a connection of its own.
 
 A tunnel that jumps through that host must start after it, or its jump opens a connection of its own. Set `after` to the jump tunnel's name:
 

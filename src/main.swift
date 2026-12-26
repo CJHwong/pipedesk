@@ -183,7 +183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Newer than anything queued, so queued work skips and quit waits only
         // for a networksetup call already running.
         _ = systemProxyRequests.next()
-        systemProxyQueue.sync { restoreSystemProxy() }
+        systemProxyQueue.sync { _ = restoreSystemProxy() }
     }
 
     // Refresh on open so no switch can show a stale position, and check the
@@ -229,8 +229,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pacServer.stop()
             systemProxyQueue.async { [weak self] in
                 guard let self, self.systemProxyRequests.isLatest(request) else { return }
-                self.restoreSystemProxy()
-                DispatchQueue.main.async { self.systemProxyNote = nil; self.refresh() }
+                let warning = self.restoreSystemProxy()
+                DispatchQueue.main.async {
+                    guard self.systemProxyRequests.isLatest(request) else { return }
+                    self.systemProxyNote = warning
+                    self.refresh()
+                }
             }
             return
         }
@@ -263,7 +267,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let request = systemProxyRequests.next()
         systemProxyQueue.async { [weak self] in
             guard let self, self.systemProxyRequests.isLatest(request) else { return }
-            self.restoreSystemProxy()
+            if let warning = self.restoreSystemProxy() {
+                DispatchQueue.main.async {
+                    guard self.systemProxyRequests.isLatest(request) else { return }
+                    self.systemProxyNote = warning
+                    self.refresh()
+                }
+            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             guard let self else { return }
@@ -271,16 +281,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func restoreSystemProxy() {
-        do { try SystemProxy.standard.restore() } catch {
-            Log.write("system proxy not restored: \(error.localizedDescription)")
+    @discardableResult
+    private func restoreSystemProxy() -> String? {
+        do {
+            try SystemProxy.standard.restore()
+            return nil
+        } catch {
+            let warning = "System proxy not restored: \(error.localizedDescription)"
+            Log.write(warning)
+            return warning
         }
     }
 
     // A crash skips applicationWillTerminate, so the record of what it changed
     // survives. Undo that first; the config load sets it again if wanted.
     private func restoreSystemProxyLeftOver() {
-        systemProxyQueue.sync { restoreSystemProxy() }
+        systemProxyNote = systemProxyQueue.sync { restoreSystemProxy() }
     }
 
     @objc private func toggleSystemProxy() {

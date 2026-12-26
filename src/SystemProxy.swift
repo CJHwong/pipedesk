@@ -190,17 +190,14 @@ func planAutoProxy(_ settings: [AutoProxySetting], ours: String) -> AutoProxyPla
     return AutoProxyPlan(enable: enable.map(\.service), skipped: foreign.map(\.service))
 }
 
-// Only the services PipeDesk turned on and that still point at its PAC. One
-// the user changed since then is theirs now.
-func servicesToRestore(recorded: [String], current: [AutoProxySetting], ours: String) -> [String] {
-    current.filter { recorded.contains($0.service) && $0.enabled && $0.url == ours }.map(\.service)
-}
-
 // A service PipeDesk pointed at its PAC, and the URL it held before. A service
 // can keep a URL while its automatic proxy is off; restore puts it back.
 struct ChangedService: Codable, Equatable {
     let service: String
     let previousURL: String?
+    // Older records cover only services that were originally disabled.
+    var previousEnabled: Bool? = nil
+    var restoringURL: Bool? = nil
 }
 
 // One entry per service, sorted. An entry already recorded wins, because it
@@ -223,6 +220,12 @@ func decodeRecord(_ data: Data) throws -> [ChangedService] {
 // restores them before anything else.
 struct SystemProxy {
     let recordFile: URL
+    private let networkSetup: ([String]) throws -> String
+
+    init(recordFile: URL, networkSetup: @escaping ([String]) throws -> String = SystemProxy.runNetworkSetup) {
+        self.recordFile = recordFile
+        self.networkSetup = networkSetup
+    }
 
     static var standard: SystemProxy {
         SystemProxy(recordFile: ProfileStore.standard.directory.appendingPathComponent("system-proxy.json"))
@@ -230,14 +233,20 @@ struct SystemProxy {
 
     // Returns the services left alone because they use another PAC.
     func apply() throws -> [String] {
+        // Finish a failed restore before trying to claim any service again.
+        var recorded = try readRecord()
+        if recorded.contains(where: { $0.restoringURL == true }) {
+            try restore()
+            recorded = []
+        }
         let settings = try currentSettings()
         let plan = planAutoProxy(settings, ours: pacURL)
-        var recorded = try readRecord()
         for service in plan.enable {
-            let previous = settings.first { $0.service == service }?.url
+            guard let original = settings.first(where: { $0.service == service }) else { continue }
             // Record first: a crash between the two steps must not lose a change.
             recorded = mergeRecord(recorded, adding: [ChangedService(
-                service: service, previousURL: previous == pacURL ? nil : previous)])
+                service: service, previousURL: original.url == pacURL ? nil : original.url,
+                previousEnabled: original.enabled)])
             try writeRecord(recorded)
             _ = try networkSetup(["-setautoproxyurl", service, pacURL])
             Log.write("system proxy: \(service) now uses \(pacURL)")
@@ -249,23 +258,68 @@ struct SystemProxy {
     }
 
     func restore() throws {
-        let recorded = try readRecord()
-        guard !recorded.isEmpty else { return }
-        let names = recorded.map(\.service)
-        for service in servicesToRestore(recorded: names, current: try currentSettings(), ours: pacURL) {
-            // Setting a URL also turns automatic proxy on, so turn it off after.
-            if let previous = recorded.first(where: { $0.service == service })?.previousURL {
-                _ = try networkSetup(["-setautoproxyurl", service, previous])
+        var remaining = try readRecord()
+        guard !remaining.isEmpty else { return }
+        let services = try parseServiceList(networkSetup(["-listallnetworkservices"]))
+        var failures: [String] = []
+        for entry in remaining {
+            let service = entry.service
+            guard services.contains(service) else {
+                failures.append("\(service) unavailable")
+                continue
             }
-            _ = try networkSetup(["-setautoproxystate", service, "off"])
-            Log.write("system proxy: \(service) restored")
+            do {
+                let setting = try currentSetting(service)
+                let resume = entry.restoringURL == true && entry.previousURL != nil
+                    && setting.url == entry.previousURL
+                if setting.enabled && (setting.url == pacURL || resume) {
+                    if !resume, let previous = entry.previousURL {
+                        // Setting a URL also enables it. Persist the exact intermediate
+                        // state first so a restart can finish just the disable step.
+                        if let index = remaining.firstIndex(where: { $0.service == service }) {
+                            remaining[index].restoringURL = true
+                        }
+                        try writeRecord(remaining)
+                        _ = try networkSetup(["-setautoproxyurl", service, previous])
+                    }
+                    if entry.previousEnabled != true {
+                        let pending = try currentSetting(service)
+                        if pending.enabled && pending.url == (entry.previousURL ?? pacURL) {
+                            _ = try networkSetup(["-setautoproxystate", service, "off"])
+                            let final = try currentSetting(service)
+                            if final.enabled && final.url == pending.url {
+                                throw PipeError.invalid("Automatic proxy is still enabled")
+                            }
+                        } else if pending.enabled && pending.url == pacURL {
+                            throw PipeError.invalid("Previous proxy URL was not restored")
+                        }
+                    }
+                    Log.write("system proxy: \(service) restored")
+                }
+                // Already off, restored, or explicitly changed by the user.
+                remaining.removeAll { $0.service == service }
+                try writeRecord(remaining)
+            } catch {
+                failures.append("\(service) (\(error.localizedDescription))")
+            }
         }
+        guard failures.isEmpty else { throw PipeError.invalid(failures.joined(separator: ", ")) }
         try FileManager.default.removeItem(at: recordFile)
+    }
+
+    private func currentSetting(_ service: String) throws -> AutoProxySetting {
+        let output = try networkSetup(["-getautoproxyurl", service])
+        let lines = output.split(separator: "\n")
+        guard lines.contains(where: { $0.hasPrefix("URL: ") }),
+              lines.contains("Enabled: Yes") || lines.contains("Enabled: No") else {
+            throw PipeError.invalid("Cannot read the automatic proxy setting for \(service)")
+        }
+        return parseAutoProxy(service: service, output: output)
     }
 
     private func currentSettings() throws -> [AutoProxySetting] {
         try parseServiceList(networkSetup(["-listallnetworkservices"])).map { service in
-            parseAutoProxy(service: service, output: try networkSetup(["-getautoproxyurl", service]))
+            try currentSetting(service)
         }
     }
 
@@ -278,7 +332,7 @@ struct SystemProxy {
         try JSONEncoder().encode(entries).write(to: recordFile, options: .atomic)
     }
 
-    private func networkSetup(_ arguments: [String]) throws -> String {
+    private static func runNetworkSetup(_ arguments: [String]) throws -> String {
         let process = Process()
         let output = Pipe()
         let errors = Pipe()

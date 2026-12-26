@@ -238,12 +238,6 @@ let current = [AutoProxySetting(service: "Wi-Fi", url: nil, enabled: false),
                AutoProxySetting(service: "Bridge", url: "http://old/proxy.pac", enabled: false)]
 precondition(planAutoProxy(current, ours: ours) == AutoProxyPlan(enable: ["Wi-Fi", "Bridge"], skipped: ["LAN"]),
              "Wrong services to change: \(planAutoProxy(current, ours: ours))")
-// Restore turns off only what PipeDesk turned on and still holds.
-let afterward = [AutoProxySetting(service: "Wi-Fi", url: ours, enabled: true),
-                 AutoProxySetting(service: "Bridge", url: "http://someone/else.pac", enabled: true),
-                 AutoProxySetting(service: "LAN", url: ours, enabled: true)]
-precondition(servicesToRestore(recorded: ["Wi-Fi", "Bridge", "Gone"], current: afterward, ours: ours) == ["Wi-Fi"],
-             "Restore touched a service PipeDesk no longer owns")
 // The record keeps each service's own PAC URL, so restore can put it back.
 // A service recorded twice keeps the URL from before PipeDesk first changed it.
 let merged = mergeRecord([ChangedService(service: "Bridge", previousURL: "http://old/proxy.pac")],
@@ -259,6 +253,72 @@ let olderRecord = try decodeRecord(Data(#"["Wi-Fi","Pixel 6"]"#.utf8))
 precondition(olderRecord
              == [ChangedService(service: "Wi-Fi", previousURL: nil), ChangedService(service: "Pixel 6", previousURL: nil)],
              "An older record no longer reads")
+
+// Fail after each mutation, then start a new controller with only the record
+// and the fake network state. No networksetup calls reach the machine.
+func checkRecovery(interruptAfter: Int, manualChange: Bool = false) throws {
+    let record = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: record) }
+    let old = "http://old/proxy.pac"
+    var url = old
+    var enabled = false
+    var mutations = 0
+    var missing = false
+    var malformed = false
+    func command(_ args: [String]) throws -> String {
+        switch args[0] {
+        case "-listallnetworkservices": return missing ? "Header\n" : "Header\nWi-Fi\n"
+        case "-getautoproxyurl": return malformed ? "unknown" : "URL: \(url)\nEnabled: \(enabled ? "Yes" : "No")\n"
+        case "-setautoproxyurl":
+            url = args[2]
+            enabled = true
+        case "-setautoproxystate":
+            precondition(args[2] == "off")
+            enabled = false
+        default: fatalError("Unexpected command")
+        }
+        mutations += 1
+        if mutations == interruptAfter { throw PipeError.invalid("interrupted") }
+        return ""
+    }
+    let proxy = SystemProxy(recordFile: record, networkSetup: command)
+    do {
+        _ = try proxy.apply()
+        try proxy.restore()
+        fatalError("Expected interruption")
+    } catch {
+        precondition(mutations == interruptAfter)
+    }
+    let next = SystemProxy(recordFile: record, networkSetup: command)
+    missing = true
+    do {
+        try next.restore()
+        fatalError("Missing service should remain pending")
+    } catch {
+        precondition(FileManager.default.fileExists(atPath: record.path))
+    }
+    missing = false
+    malformed = true
+    do {
+        try next.restore()
+        fatalError("Invalid settings must not discard the record")
+    } catch {
+        precondition(FileManager.default.fileExists(atPath: record.path))
+    }
+    malformed = false
+    if manualChange { url = "http://user/proxy.pac"; enabled = true }
+    try next.restore()
+    precondition(!FileManager.default.fileExists(atPath: record.path))
+    if manualChange {
+        precondition(url == "http://user/proxy.pac" && enabled && mutations == interruptAfter)
+    } else {
+        precondition(url == old && !enabled && mutations == 3)
+    }
+}
+for step in 1...3 {
+    try checkRecovery(interruptAfter: step)
+    try checkRecovery(interruptAfter: step, manualChange: true)
+}
 
 // A config edit restarts only the tunnels it changed.
 func tunnel(_ name: String, port: UInt16) -> TunnelConfig {
